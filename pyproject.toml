@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voidwalker"
+version = "0.1.0"
+description = "Autonomous multi-agent AI system — Think. Plan. Collaborate. Execute. Evolve."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "VOIDWALKER" }]
+license = { text = "MIT" }
+
+dependencies = [
+    "pydantic>=2.7,<3",
+    "pydantic-settings>=2.3,<3",
+    "python-dotenv>=1.0,<2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8,<9",
+    "ruff>=0.8,<1",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
