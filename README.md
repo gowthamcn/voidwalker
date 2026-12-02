@@ -2,6 +2,8 @@
 
 **Think. Plan. Collaborate. Execute. Evolve.**
 
+Voidwalker is an autonomous multi-agent AI system that uses intelligent agents to collaborate, plan, and execute complex tasks with AI reasoning, memory, tool integration, and self-correction.
+
 An autonomous multi-agent AI system being built from scratch as a serious portfolio and engineering project.
 
 ## Technology Stack
