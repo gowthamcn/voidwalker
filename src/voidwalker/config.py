@@ -75,7 +75,12 @@ class Settings(BaseSettings):
     max_retries: int = Field(
         default=3,
         ge=0,
-        description="Maximum number of retry attempts",
+        description="Maximum number of retry attempts for model provider calls",
+    )
+    orchestrator_max_retries: int = Field(
+        default=3,
+        ge=0,
+        description="Maximum number of retry attempts for graph execution",
     )
 
     # ── Logging ──
