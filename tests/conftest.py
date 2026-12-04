@@ -21,8 +21,11 @@ def settings(tmp_path: Path, monkeypatch: MonkeyPatch) -> Settings:
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("LOG_LEVEL", "DEBUG")
     monkeypatch.setenv("DEFAULT_PROVIDER", "ollama")
+    monkeypatch.setenv("DEFAULT_MODEL_PROVIDER", "ollama")
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434")
     monkeypatch.setenv("OLLAMA_MODEL", "qwen3:4b")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("HOSTED_MODEL_API_KEY", raising=False)
+    monkeypatch.delenv("HOSTED_MODEL_NAME", raising=False)
 
     return Settings()

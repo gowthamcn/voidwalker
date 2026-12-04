@@ -10,8 +10,8 @@ An autonomous multi-agent AI system being built from scratch as a serious portfo
 
 - Python 3.11+
 - uv
-- LangGraph, LangChain, langchain-core (planned — Phase 2+)
-- langchain-openai, langchain-ollama (planned)
+- LangChain, langchain-core (Phase 2)
+- langchain-openai, langchain-ollama (Phase 2)
 - Ollama with qwen3:4b for local inference
 - OpenAI-compatible hosted API (Agnes 2.5 Flash optional)
 - ddgs, arxiv, pypdf, fpdf2 (planned — Phase 5)
@@ -32,6 +32,32 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
+## Phase 2: AI Model Integration
+
+VOIDWALKER now supports local (Ollama) and hosted (OpenAI-compatible) model providers.
+
+### Using the local model (Ollama)
+
+```bash
+# Ensure Ollama is running with qwen3:4b
+ollama pull qwen3:4b
+
+uv run python -m voidwalker --check-config
+```
+
+### Using a hosted model
+
+```bash
+cp .env.example .env
+# Edit .env to set:
+# DEFAULT_MODEL_PROVIDER=hosted
+# HOSTED_MODEL_API_KEY=your-key
+# HOSTED_MODEL_NAME=your-model
+# HOSTED_MODEL_BASE_URL=https://api.example.com/v1  # optional
+
+uv run python -m voidwalker --check-config
+```
+
 ## Configuration
 
 Copy `.env.example` to `.env` and adjust as needed. Never commit real credentials.
@@ -42,7 +68,7 @@ cp .env.example .env
 
 ## Roadmap
 
-The project follows a 10-phase roadmap. Phase 1 (project foundation) is current. See `docs/ROADMAP.md`.
+The project follows a 10-phase roadmap. Phase 1 (project foundation) is complete. Phase 2 (AI model integration) is current. See `docs/ROADMAP.md`.
 
 ## Security
 

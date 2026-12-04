@@ -2,7 +2,9 @@
 
 ## Scope
 
-Phase 1 establishes the project foundation only. No AI model integrations, LangGraph workflows, agents, memory, RAG, or dashboard code are present. Those are introduced in their appropriate later phases.
+Phase 1 establishes the project foundation only. Phase 2 adds AI model integration.
+No LangGraph workflows, agents, memory, RAG, or dashboard code are present.
+Those are introduced in their appropriate later phases.
 
 ## Folder Layout
 
@@ -23,12 +25,22 @@ voidwalker/
 │       ├── __main__.py    # `python -m voidwalker` smoke entry point
 │       ├── cli.py         # minimal CLI: version + config check
 │       ├── config.py      # Pydantic Settings (env-backed, no hardcoded secrets)
-│       └── logging_config.py  # stdlib logging to console + rotating file
+│       ├── logging_config.py  # stdlib logging to console + rotating file
+│       ├── models.py      # Phase 2: Pydantic domain models (ModelResponse, etc.)
+│       ├── errors.py      # Phase 2: Provider exceptions
+│       ├── model_factory.py  # Phase 2: Model provider factory
+│       └── providers/
+│           ├── __init__.py     # Phase 2: Providers package
+│           ├── ollama.py       # Phase 2: Ollama local provider
+│           └── hosted.py       # Phase 2: Hosted OpenAI-compatible provider
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py        # shared pytest fixtures
-│   ├── test_config.py     # configuration defaults + env override tests
-│   └── test_logging.py    # logging configuration tests
+│   ├── test_config.py     # Phase 1: configuration defaults + env override tests
+│   ├── test_logging.py    # Phase 1: logging configuration tests
+│   ├── test_config_phase2.py  # Phase 2: model configuration tests
+│   ├── test_model_factory.py  # Phase 2: model factory unit tests (mocks)
+│   └── test_providers.py  # Phase 2: provider integration tests (skippable)
 └── docs/
     ├── ARCHITECTURE.md
     ├── ROADMAP.md
@@ -60,6 +72,27 @@ Configuration fields for both Ollama (local) and OpenAI-compatible (hosted) prov
 ### Ruff
 
 `line-length = 100` is set at the configuration root of `.ruff.toml` (applying to both lint and format), not nested under `[format]`.
+
+### Phase 2: Model Integration
+
+Phase 2 adds a clean model integration layer supporting Ollama (local) and hosted (OpenAI-compatible) providers.
+
+#### Components
+
+- **`src/voidwalker/models.py`** — Pydantic domain models: `ModelResponse`, `ModelProvider`, `ModelType`.
+- **`src/voidwalker/errors.py`** — Custom exceptions: `ProviderError`, `ProviderInitializationError`, `UnsupportedProviderError`, `MissingCredentialError`, `ModelInvocationError`.
+- **`src/voidwalker/providers/ollama.py`** — `OllamaProvider` wrapping `langchain_ollama.ChatOllama`.
+- **`src/voidwalker/providers/hosted.py`** — `HostedProvider` wrapping `langchain_openai.ChatOpenAI`.
+- **`src/voidwalker/model_factory.py`** — `create_model(settings)` factory returning a provider wrapper.
+- **`src/voidwalker/config.py`** — Extended with Phase 2 fields (`default_model_provider`, `hosted_model_*`, `temperature`, `request_timeout`, `max_retries`).
+
+#### Design Decisions
+
+- **No silent fallbacks**: If the requested provider fails to initialize, a clear error is raised. No automatic switching.
+- **Optional hosted provider**: Hosted model creation requires an API key and model name. The base URL is optional.
+- **Initialization separate from invocation**: Creating a client does not verify service reachability.
+- **API key secrecy**: Keys are never logged, printed, or included in error messages.
+- **Backward compatibility**: Phase 1 config fields (`default_provider`, `openai_api_key`, `openai_base_url`) remain and sync with Phase 2 names.
 
 ## Roadmap
 
