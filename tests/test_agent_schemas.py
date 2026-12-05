@@ -9,7 +9,7 @@ Pydantic model classes are referenced by test methods but not collected as tests
 from __future__ import annotations
 
 import pytest
-from pydantic import ValidationError
+from pydantic_core import ValidationError
 
 from voidwalker.agents.base import BaseAgentInput
 from voidwalker.agents.schemas import (
