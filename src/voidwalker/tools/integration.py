@@ -15,7 +15,7 @@ from pydantic import BaseModel, ValidationError
 
 from voidwalker.agents.base import BaseAgent, BaseAgentInput, BaseAgentOutput
 from voidwalker.orchestrator.state import OrchestratorState, _merge_results
-from voidwalker.tools.registry import get_tool_registry, ToolResult
+from voidwalker.tools.registry import get_tool_registry, register_tool, list_tools
 from voidwalker.tools.schemas import (
     WebSearchInput,
     WebSearchOutput,
@@ -25,6 +25,7 @@ from voidwalker.tools.schemas import (
     CreateFileInput,
     ReadFileInput,
     ReadFileOutput,
+    ToolResult,
 )
 
 
@@ -39,10 +40,7 @@ class ToolIntegrationError(Exception):
 
 
 class ToolExecutionContext:
-    """Context passed to tool executors from the LangGraph orchestrator.
-
-    Carries the agent name, workflow state, subtask ID, and approval gate flag.
-    """
+    """Context passed to tool executors from the LangGraph orchestrator."""
 
     def __init__(
         self,
@@ -58,11 +56,7 @@ class ToolExecutionContext:
 
 
 class ToolInvoker:
-    """Invokes tools within the LangGraph workflow context.
-
-    Handles schema validation, approval gate checks, tool execution,
-    and result merging into the workflow state.
-    """
+    """Invokes tools within the LangGraph workflow context."""
 
     def __init__(self, registry=None):
         self.registry = get_tool_registry() if registry is None else registry
@@ -85,6 +79,7 @@ class ToolInvoker:
         Returns:
             ToolResult with execution status and output
         """
+        # Get tool configuration
         tool_config = self.registry.get(tool_name)
         if tool_config is None:
             return ToolResult(
@@ -93,17 +88,16 @@ class ToolInvoker:
                 error=f"Unknown tool: {tool_name}",
             )
 
+        # Determine approval requirement
         needs_approval = (
             require_approval
             if require_approval is not None
-            else tool_config["requires_approval"]
-            or context.approval_gate
+            else tool_config["requires_approval"] or context.approval_gate
         )
 
+        # Validate input schema
         try:
-            validated_input = tool_config["input_schema"](
-                **input_data.model_dump()
-            )
+            validated_input = tool_config["input_schema"](**input_data.model_dump())
         except ValidationError as e:
             return ToolResult(
                 status="error",
@@ -111,7 +105,10 @@ class ToolInvoker:
                 error=f"Input validation failed: {str(e)}",
             )
 
+        # Approval gate check
         if needs_approval and not context.approval_gate:
+            # In production, this would integrate with an approval UI
+            # For now, simulate denial for safety tools
             if tool_name in ("create_file", "write_file"):
                 return ToolResult(
                     status="approval_required",
@@ -120,21 +117,14 @@ class ToolInvoker:
                     approval_required=True,
                 )
 
+        # Execute the tool
         try:
             result = self._execute_tool(tool_name, validated_input)
-            tr = ToolResult(
+            return ToolResult(
                 status="success",
                 tool_name=tool_name,
-                result=result.model_dump()
-                if hasattr(result, "model_dump")
-                else result,
+                result=result.model_dump() if hasattr(result, "model_dump") else result,
             )
-            if context.subtask_id:
-                if context.workflow_state:
-                    context.workflow_state = _merge_results(
-                        context.workflow_state, {context.subtask_id: tr.result}
-                    )
-            return tr
         except Exception as e:
             return ToolResult(
                 status="error",
@@ -145,38 +135,60 @@ class ToolInvoker:
     def _execute_tool(self, tool_name: str, input_data: BaseModel) -> Any:
         """Dispatch to the appropriate tool executor."""
         from voidwalker.tools.executor import ToolExecutor as TE
+
         executer = TE()
         method_name = f"_execute_{tool_name}"
         if hasattr(executer, method_name):
             return getattr(executer, method_name)(input_data)
         else:
+            # Generic fallback - return the input validated
             return input_data
 
 
+# Register default tools during module import
 def _register_default_tools():
     """Register default tools available to all agents."""
     from voidwalker.tools.schemas import (
-        WebSearchInput, WebSearchOutput, PDFFextractInput, PDFExtractionOutput,
-        SafeFileOperationInput, CreateFileInput, ReadFileInput, ReadFileOutput
-    )
-    from voidwalker.tools.registry import register_tool
-
-    register_tool(
-        name="web_search", description="Search the web for information and articles",
-        input_schema=WebSearchInput, output_schema=WebSearchOutput, requires_approval=False
-    )
-    register_tool(
-        name="pdf_extract", description="Extract text content from PDF documents",
-        input_schema=PDFFextractInput, output_schema=PDFExtractionOutput, requires_approval=False
-    )
-    register_tool(
-        name="create_file", description="Create a new file in the configured workspace",
-        input_schema=CreateFileInput, requires_approval=True
-    )
-    register_tool(
-        name="read_file", description="Read a file from the configured workspace",
-        input_schema=SafeFileOperationInput, requires_approval=False
+        WebSearchInput,
+        WebSearchOutput,
+        PDFFextractInput,
+        PDFExtractionOutput,
+        SafeFileOperationInput,
+        CreateFileInput,
+        ReadFileInput,
+        ReadFileOutput,
     )
 
+    register_tool(
+        name="web_search",
+        description="Search the web for information and articles",
+        input_schema=WebSearchInput,
+        output_schema=WebSearchOutput,
+        requires_approval=False,
+    )
 
+    register_tool(
+        name="pdf_extract",
+        description="Extract text content from PDF documents",
+        input_schema=PDFFextractInput,
+        output_schema=PDFExtractionOutput,
+        requires_approval=False,
+    )
+
+    register_tool(
+        name="create_file",
+        description="Create a new file in the configured workspace",
+        input_schema=CreateFileInput,
+        requires_approval=True,  # File creation requires approval
+    )
+
+    register_tool(
+        name="read_file",
+        description="Read a file from the configured workspace",
+        input_schema=SafeFileOperationInput,
+        requires_approval=False,
+    )
+
+
+# Register tools on import
 _register_default_tools()
