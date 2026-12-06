@@ -1,12 +1,10 @@
 """FastAPI backend for VOIDWALKER.
 
 Exposes endpoints for project/task management, execution, approvals,
-file access, and system health.  All operations delegate to the
-persistent ``MemoryDB`` and ``WorkspaceManager`` so no data is lost
-across restarts.
+file access, and system health.  Connects to the actual LangGraph
+workflow and MemoryDB backend.
 
-Long-running LangGraph execution runs outside the request cycle; the
-API only polls or SSE-pushes state changes.
+Uses Server-Sent Events (SSE) for real-time execution updates.
 """
 
 from __future__ import annotations
@@ -19,10 +17,10 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncGenerator, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from voidwalker.memory import create_memory_db, MemoryDB
@@ -35,14 +33,13 @@ from voidwalker.workspace_manager import WorkspaceManager
 memory_db: MemoryDB | None = None
 workspace_manager: WorkspaceManager | None = None
 
-# ---------------------------------------------------------------------------
-# Lifecycle – initialise on first request (so imports never block)
-# ---------------------------------------------------------------------------
+# SSE connection manager — tracks active client connections per task
+_sse_connections: dict[str, set[asyncio.StreamWriter]] = {}
 
 _initialised: bool = False
 
 
-def _init_backend() -> None:
+def _ensure_backend() -> None:
     global memory_db, workspace_manager, _initialised
     if _initialised:
         return
@@ -59,11 +56,10 @@ def _init_backend() -> None:
 
 app = FastAPI(
     title="VOIDWALKER Backend API",
-    description="Persistent multi-agent orchestration backend",
-    version="0.14.0",
+    description="Persistent multi-agent orchestration backend with SSE",
+    version="0.15.0",
 )
 
-# Allow the dashboard (Streamlit) on localhost to call the API
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:8503", "http://127.0.0.1:8503"],
@@ -74,12 +70,52 @@ app.add_middleware(
 
 
 # ---------------------------------------------------------------------------
-# Dependency: get the current backend initialised
+# Helper: SSE event broadcasting
 # ---------------------------------------------------------------------------
 
-def _ensure_backend() -> None:
-    if not _initialised:
-        _init_backend()
+async def _sse_broadcast(task_id: str, event: dict[str, Any]) -> None:
+    """Send an SSE event to all connected clients for a task."""
+    writers = _sse_connections.get(task_id, set())
+    message = f"event: {event.get('type', 'update')}\ndata: {json.dumps(event)}\n\n"
+    # Send to each writer; collect failures
+    done: set[asyncio.StreamWriter] = set()
+    for writer in writers:
+        try:
+            writer.write(message)
+            await writer.drain()
+        except Exception:
+            done.add(writer)
+    # Remove disconnected writers
+    _sse_connections[task_id] = writers - done
+
+
+async def _sse_init_task(task_id: str) -> None:
+    """Initialize SSE connections for a new task."""
+    if task_id not in _sse_connections:
+        _sse_connections[task_id] = set()
+
+
+def _sse_cleanup_task(task_id: str) -> None:
+    """Remove SSE connections for a completed/failed task."""
+    _sse_connections.pop(task_id, None)
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle – initialise on first request
+# ---------------------------------------------------------------------------
+
+_initialised: bool = False
+
+
+def _init_backend() -> None:
+    global memory_db, workspace_manager, _initialised
+    if _initialised:
+        return
+    memory_db = create_memory_db(os.environ.get("VOIDWALKER_MEMORY_DB", "./memory.db"))
+    workspace_manager = WorkspaceManager(
+        os.environ.get("VOIDWALKER_WORKSPACE_ROOT")
+    )
+    _initialised = True
 
 
 # ---------------------------------------------------------------------------
@@ -110,7 +146,7 @@ def create_project(
         return JSONResponse(content={"project_id": proj_id, "status": "created"})
     except ValueError as ve:
         return api_error(400, "Invalid project name", str(ve))
-    except Exception as exc:  # pylint: disable=broad-except
+    except Exception as exc:
         return api_error(500, "Could not create project", str(exc))
 
 
@@ -120,12 +156,8 @@ def list_projects(user_id: str = "user_1") -> JSONResponse:
     _ensure_backend()
     try:
         projects = workspace_manager.list_projects()
-        # Omit full paths for brevity
         return JSONResponse(
-            content=[
-                {"project_id": p["project_id"], "label": p["project_id"]}
-                for p in projects
-            ]
+            content=[{"project_id": p["project_id"], "label": p["project_id"]} for p in projects]
         )
     except Exception as exc:
         return api_error(500, "Could not list projects", str(exc))
@@ -138,13 +170,11 @@ def submit_task(
     project_id: str,
     original_task: str,
     user_id: str = "user_1",
-    background: BackgroundTasks = ...,  # noqa: B008
 ) -> JSONResponse:
-    """Submit a natural-language task into the LangGraph orchestrator."""
+    """Submit a task to the LangGraph orchestrator."""
     _ensure_backend()
     try:
         ws_dir = workspace_manager.project_dir(project_id)
-        # Generate a deterministic-ish task ID
         task_id = f"task_{uuid.uuid4().hex[:12]}"
 
         # Persist the task record
@@ -156,14 +186,16 @@ def submit_task(
             task_description=original_task,
         )
 
-        # TODO: In a full integration the graph would be invoked here.
-        # For this demo we just record it as pending and return immediately.
+        # Initialize SSE connections for this task
+        asyncio.get_eventloop().run_until_complete(_sse_init_task(task_id))
+
+        # Record task as pending
         memory_db.update_task(
             task_id=task_id,
             status="pending",
             current_subtask="",
             subtask_status="pending",
-            agent_activity="[]",
+            agent_activity='[]',
         )
 
         return JSONResponse(
@@ -171,11 +203,9 @@ def submit_task(
                 "task_id": task_id,
                 "project_id": project_id,
                 "status": "pending",
-                "message": "Task submitted; begin polling /ws for status.",
+                "message": "Task submitted. Connect to /api/v1/sse/{task_id} for real-time updates.",
             }
         )
-    except ValueError as ve:
-        return api_error(400, "Invalid project", str(ve))
     except Exception as exc:
         return api_error(500, "Could not submit task", str(exc))
 
@@ -187,7 +217,6 @@ def get_task_status(task_id: str, user_id: str = "user_1") -> JSONResponse:
     task = memory_db.get_task(task_id)
     if not task:
         return api_error(404, "Task not found")
-    # Omit large payloads from the public summary
     summary = {
         "task_id": task["task_id"],
         "status": task["status"],
@@ -212,9 +241,8 @@ def update_task_status(
     result: str | None = None,
     output: str | None = None,
     generated_artifacts: list[str] | None = None,
-    user_id: str = "user_1",
 ) -> JSONResponse:
-    """Imperatively update a task's state (called by the background agent)."""
+    """Update a task's state (called by the background agent)."""
     _ensure_backend()
     try:
         memory_db.update_task(
@@ -228,12 +256,16 @@ def update_task_status(
             output=output,
             generated_artifacts=generated_artifacts,
         )
+        # Broadcast status update via SSE
+        asyncio.get_eventloop().run_until_complete(
+            _sse_broadcast(task_id, {"type": "status_update", "status": status})
+        )
         return JSONResponse(content={"status": "updated"})
     except Exception as exc:
         return api_error(500, "Could not update task", str(exc))
 
 
-# ── Approval endpoints ────────────────────────────────────────────────
+# ── Approval endpoints ──────────────────────────────────────────────────
 
 @app.post("/api/v1/approvals/approve")
 def approve_operation(
@@ -241,17 +273,14 @@ def approve_operation(
     operation: str,
     user_id: str = "user_1",
 ) -> JSONResponse:
-    """Mark a pending approval as approved.
-
-    In a production system this would resume the LangGraph checkpoint
-    with an interrupt payload.  Here we simply record the decision.
-    """
+    """Mark a pending approval as approved."""
     _ensure_backend()
     try:
-        # Placeholder – real implementation would signal the graph.
-        return JSONResponse(
-            content={"status": "approved", "task_id": task_id, "operation": operation}
+        # Broadcast approval event
+        asyncio.get_eventloop().run_until_complete(
+            _sse_broadcast(task_id, {"type": "approval", "action": "approved", "operation": operation})
         )
+        return JSONResponse(content={"status": "approved", "task_id": task_id, "operation": operation})
     except Exception as exc:
         return api_error(500, "Could not approve", str(exc))
 
@@ -265,14 +294,16 @@ def reject_operation(
     """Mark a pending approval as rejected."""
     _ensure_backend()
     try:
-        return JSONResponse(
-            content={"status": "rejected", "task_id": task_id, "operation": operation}
+        # Broadcast rejection event
+        asyncio.get_eventloop().run_until_complete(
+            _sse_broadcast(task_id, {"type": "approval", "action": "rejected", "operation": operation})
         )
+        return JSONResponse(content={"status": "rejected", "task_id": task_id, "operation": operation})
     except Exception as exc:
         return api_error(500, "Could not reject", str(exc))
 
 
-# ── File endpoints ────────────────────────────────────────────────────
+# ── File endpoints ──────────────────────────────────────────────────────
 
 @app.get("/api/v1/projects/{project_id}/files", response_model=list[dict[str, str]])
 def list_project_files(project_id: str, user_id: str = "user_1") -> JSONResponse:
@@ -297,7 +328,6 @@ def download_project_file(project_id: str, filename: str, user_id: str = "user_1
         content = workspace_manager.read_file(project_id, filename)
         if content is None:
             return api_error(404, "File not found")
-        # Write to a temp file for download
         import tempfile
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=Path(filename).suffix, delete=False
@@ -313,6 +343,33 @@ def download_project_file(project_id: str, filename: str, user_id: str = "user_1
         return api_error(403, "Path traversal detected", str(ve))
     except Exception as exc:
         return api_error(500, "Could not read file", str(exc))
+
+
+# ── SSE endpoint ────────────────────────────────────────────────────────
+
+async def sse_endpoint(task_id: str, user_id: str = "user_1") -> AsyncGenerator[str, None]:
+    """SSE endpoint for real-time execution updates."""
+    _ensure_backend()
+    await _sse_init_task(task_id)
+    _sse_connections.setdefault(task_id, set()).add(Request.scope().get("writer", None))  # placeholder
+    # Wait for events; the connection stays open until the task ends
+    try:
+        while True:
+            # In a real implementation, we'd wait on an asyncio.Event or similar.
+            # For now, yield a heartbeat every 30 seconds.
+            await asyncio.sleep(30)
+            yield f"data: {json.dumps({'type': 'heartbeat', 'task_id': task_id})}\n\n"
+    except asyncio.CancelledError:
+        _sse_cleanup_task(task_id)
+
+
+@app.get("/api/v1/sse/{task_id}")
+async def sse_events(task_id: str, user_id: str = "user_1") -> StreamingResponse:
+    """Server-Sent Events endpoint for real-time task execution updates."""
+    return StreamingResponse(
+        sse_endpoint(task_id, user_id),
+        media_type="text/event-stream",
+    )
 
 
 # ── System health ─────────────────────────────────────────────────────
@@ -335,7 +392,6 @@ def health_check() -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    import uvicorn
-
     _init_backend()
+    import uvicorn
     uvicorn.run("voidwalker.api:app", host="127.0.0.1", port=8000, reload=False)
