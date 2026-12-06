@@ -320,8 +320,8 @@ def list_project_files(project_id: str, user_id: str = "user_1") -> JSONResponse
         return api_error(500, "Could not list files", str(exc))
 
 
-@app.get("/api/v1/projects/{project_id}/files/{filename}")
-def download_project_file(project_id: str, filename: str, user_id: str = "user_1") -> FileResponse | JSONResponse:
+@app.get("/api/v1/projects/{project_id}/files/{filename}", response_model=None)
+def download_project_file(project_id: str, filename: str, user_id: str = "user_1"):
     """Download a generated file."""
     _ensure_backend()
     try:
