@@ -1,13 +1,12 @@
-"""Enhanced error handling and recovery for VOIDWALKER.
-
-Provides structured error types, recovery strategies, and
-integration with the existing MemoryDB and LangGraph workflow.
-"""
-
 from __future__ import annotations
 
 import asyncio
-import traceback
+import json
+import os
+import sqlite3
+import threading
+import time
+import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -98,11 +97,13 @@ class ErrorHandler:
 
     def _is_recoverable(self, category: ErrorCategory) -> bool:
         """Determine if an error category is recoverable."""
-        recoverable = {ErrorCategory.VALIDATION, ErrorCategory.PARSING, ErrorResource}
+        recoverable = {ErrorCategory.VALIDATION, ErrorCategory.PARSING, ErrorCategory.RESOURCE}
         return category in recoverable
 
     def determine_recovery_strategy(self, error: ErrorInfo) -> RecoveryStrategy:
         """Determine the recovery strategy for an error."""
+        from voidwalker.error_handling import RecoveryStrategy
+
         strategies: dict[ErrorCategory, RecoveryStrategy] = {
             ErrorCategory.VALIDATION: RecoveryStrategy(
                 strategy_id="val_001",

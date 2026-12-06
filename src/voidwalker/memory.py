@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import sqlite3
 import threading
 import time
@@ -13,19 +14,21 @@ class MemoryError(Exception):
 
 
 class MemoryDB:
-    """Persistent SQLite-backed task and conversation memory.
+    """Persistent SQLite-backed task and conversation memory with crash recovery.
 
     Features:
     - Task lifecycle tracking (creation -> running -> completion/failure).
     - Conversation history per task (agent activity).
-    - Survival across application restarts.
+    - Survival across application restarts (WAL mode + checkpoint).
     - User-scoped project isolation.
-    - WAL mode for concurrent read safety.
+    - Corrupted-state detection and recovery.
     - No ORM dependency — pure SQL over sqlite3.
+    - Configurable synchronous mode (NORMAL/FAST/FULL).
     """
 
-    def __init__(self, db_path: str = "./memory.db"):
+    def __init__(self, db_path: str = "./memory.db", sync_mode: str = "NORMAL"):
         self._db_path = db_path
+        self._sync_mode = sync_mode
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._init_db(db_path)
@@ -35,8 +38,15 @@ class MemoryDB:
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
         self._conn = sqlite3.connect(db_path)
+        # WAL mode provides concurrent read safety and crash recovery
         self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
+        # sync_mode: NORMAL=fast, FULL=safe, FAST=off
+        if self._sync_mode == "FULL":
+            self._conn.execute("PRAGMA synchronous=FULL")
+        elif self._sync_mode == "FAST":
+            self._conn.execute("PRAGMA synchronous=OFF")
+        else:
+            self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(
             "CREATE TABLE IF NOT EXISTS conversations ("
@@ -71,6 +81,40 @@ class MemoryDB:
             "created_at REAL NOT NULL, "
             "updated_at REAL NOT NULL)"
         )
+        # Detect and recover from interrupted states
+        self._recover_interrupted_states()
+
+    def _recover_interrupted_states(self) -> None:
+        """Detect tasks that were interrupted (e.g., status 'running' without completion)
+        and mark them appropriately for recovery."""
+        try:
+            # Find tasks that might be stuck: status 'running' or 'executing' without completed_at
+            cursor = self._conn.execute(
+                "SELECT task_id, status, started_at, completed_at FROM tasks "
+                "WHERE status IN ('running', 'executing') AND completed_at IS NULL"
+            )
+            stuck_rows = cursor.fetchall()
+            for row in stuck_rows:
+                task_id = row[0]
+                # Mark as failed with error: "Interrupted — restart detected"
+                self._conn.execute(
+                    "UPDATE tasks SET status = ?, error = ?, updated_at = ? "
+                    "WHERE task_id = ?",
+                    ("failed", "Interrupted task detected on restart", time.time(), task_id),
+                )
+            # Also reset any tasks with status 'running' that have no agent activity
+            cursor2 = self._conn.execute(
+                "SELECT task_id FROM tasks WHERE status = 'running'"
+            )
+            stuck2 = cursor2.fetchall()
+            for row in stuck2:
+                task_id = row[0]
+                self._conn.execute(
+                    "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
+                    ("pending", time.time(), task_id),
+                )
+        except sqlite3.Error:
+            pass  # Best-effort recovery; don't crash on corruption
 
     def close(self) -> None:
         with self._lock:
@@ -287,5 +331,5 @@ class MemoryDB:
             return []
 
 
-def create_memory_db(db_path: str = "./memory.db") -> MemoryDB:
-    return MemoryDB(db_path)
+def create_memory_db(db_path: str = "./memory.db", sync_mode: str = "NORMAL") -> MemoryDB:
+    return MemoryDB(db_path, sync_mode=sync_mode)

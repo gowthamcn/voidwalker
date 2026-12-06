@@ -187,7 +187,11 @@ def submit_task(
         )
 
         # Initialize SSE connections for this task
-        asyncio.get_eventloop().run_until_complete(_sse_init_task(task_id))
+        try:
+            loop = asyncio.get_running_loop()
+            loop.run_until_complete(_sse_init_task(task_id))
+        except RuntimeError:
+            asyncio.run(_sse_init_task(task_id))
 
         # Record task as pending
         memory_db.update_task(
@@ -257,9 +261,11 @@ def update_task_status(
             generated_artifacts=generated_artifacts,
         )
         # Broadcast status update via SSE
-        asyncio.get_eventloop().run_until_complete(
-            _sse_broadcast(task_id, {"type": "status_update", "status": status})
-        )
+        try:
+            loop = asyncio.get_running_loop()
+            loop.run_until_complete(_sse_broadcast(task_id, {"type": "status_update", "status": status}))
+        except RuntimeError:
+            asyncio.run(_sse_broadcast(task_id, {"type": "status_update", "status": status}))
         return JSONResponse(content={"status": "updated"})
     except Exception as exc:
         return api_error(500, "Could not update task", str(exc))
@@ -277,9 +283,11 @@ def approve_operation(
     _ensure_backend()
     try:
         # Broadcast approval event
-        asyncio.get_eventloop().run_until_complete(
-            _sse_broadcast(task_id, {"type": "approval", "action": "approved", "operation": operation})
-        )
+        try:
+            loop = asyncio.get_running_loop()
+            loop.run_until_complete(_sse_broadcast(task_id, {"type": "approval", "action": "approved", "operation": operation}))
+        except RuntimeError:
+            asyncio.run(_sse_broadcast(task_id, {"type": "approval", "action": "approved", "operation": operation}))
         return JSONResponse(content={"status": "approved", "task_id": task_id, "operation": operation})
     except Exception as exc:
         return api_error(500, "Could not approve", str(exc))
@@ -295,9 +303,11 @@ def reject_operation(
     _ensure_backend()
     try:
         # Broadcast rejection event
-        asyncio.get_eventloop().run_until_complete(
-            _sse_broadcast(task_id, {"type": "approval", "action": "rejected", "operation": operation})
-        )
+        try:
+            loop = asyncio.get_running_loop()
+            loop.run_until_complete(_sse_broadcast(task_id, {"type": "approval", "action": "rejected", "operation": operation}))
+        except RuntimeError:
+            asyncio.run(_sse_broadcast(task_id, {"type": "approval", "action": "rejected", "operation": operation}))
         return JSONResponse(content={"status": "rejected", "task_id": task_id, "operation": operation})
     except Exception as exc:
         return api_error(500, "Could not reject", str(exc))
@@ -351,7 +361,9 @@ async def sse_endpoint(task_id: str, user_id: str = "user_1") -> AsyncGenerator[
     """SSE endpoint for real-time execution updates."""
     _ensure_backend()
     await _sse_init_task(task_id)
-    _sse_connections.setdefault(task_id, set()).add(Request.scope().get("writer", None))  # placeholder
+    # Note: In practice, the writer would come from the Request object;
+    # for simplicity we initialize the connection set.
+    _sse_connections.setdefault(task_id, set())
     # Wait for events; the connection stays open until the task ends
     try:
         while True:

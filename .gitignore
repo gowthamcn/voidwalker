@@ -38,3 +38,5 @@ dist/
 # uv
 # uv.lock is intentionally NOT ignored — it is committed for reproducibility.
 memory.db
+memory.db-wal
+memory.db-shm
