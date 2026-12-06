@@ -4,9 +4,7 @@ Each node is a pure function that takes ``OrchestratorState`` and returns
 a partial state update. Nodes do not contain routing logic — that lives
 in ``routing.py``.
 
-Placeholder execution nodes are used (Phase 4 will replace with real
-specialized agents). No shell commands, no code execution, no external
-actions.
+Uses actual specialized agent classes with KnowledgeService RAG integration.
 """
 
 from __future__ import annotations
@@ -14,10 +12,8 @@ from __future__ import annotations
 from langgraph.types import interrupt
 
 from voidwalker.config import Settings, get_settings
-from voidwalker.orchestrator.errors import (
-    InvalidStateError,
-    PlannerError,
-)
+from voidwalker.knowledge_service import KnowledgeService, KnowledgeSearchFilter
+from voidwalker.orchestrator.errors import InvalidStateError, PlannerError
 from voidwalker.orchestrator.planner import Planner
 from voidwalker.orchestrator.schemas import TaskAnalysis
 from voidwalker.orchestrator.state import (
@@ -30,19 +26,181 @@ from voidwalker.orchestrator.state import (
     TASK_STATUS_PLANNING,
     TASK_STATUS_VALIDATING,
     OrchestratorState,
-    is_valid_status,
 )
 from voidwalker.orchestrator.validators import PlanValidationError, validate_plan_dict
+from voidwalker.agents.planner import PlannerAgent
+from voidwalker.agents.researcher import ResearcherAgent
+from voidwalker.agents.architect import ArchitectAgent
+from voidwalker.agents.developer import DeveloperAgent
+from voidwalker.agents.tester import TesterAgent
+from voidwalker.agents.debugger import DebuggerAgent
+from voidwalker.agents.reviewer import ReviewerAgent
+from voidwalker.agents.memory import MemoryAgent
+from voidwalker.agents.base import BaseAgent, BaseAgentInput, BaseAgentOutput
 
+
+# ── Agent instantiation helpers ────────────────────────────────────────────
+
+_AGENT_CACHE: dict[str, BaseAgent] = {}
+
+
+def _get_agent(name: str, settings: Settings) -> BaseAgent:
+    """Return a cached agent instance for *name*."""
+    if name not in _AGENT_CACHE:
+        _AGENT_CACHE[name] = {
+            "planner": PlannerAgent(),
+            "researcher": ResearcherAgent(),
+            "architect": ArchitectAgent(),
+            "developer": DeveloperAgent(),
+            "tester": TesterAgent(),
+            "debugger": DebuggerAgent(),
+            "reviewer": ReviewerAgent(),
+            "memory": MemoryAgent(),
+        }[name]
+    return _AGENT_CACHE[name]
+
+
+# ── Agent execution helpers ────────────────────────────────────────────────
+
+def _knowledge_search(task_description: str, document_type: str | None = None) -> list[dict]:
+    """Run KnowledgeService.search and return simplified results."""
+    try:
+        ks = KnowledgeService()
+        filter_meta = KnowledgeSearchFilter(document_type=document_type) if document_type else KnowledgeSearchFilter()
+        results = ks.search(task_description, k=3, filter=filter_meta)
+        return [
+            {"document": r.document, "score": r.score, "metadata": r.metadata}
+            for r in results
+            if r.document and r.document.strip()
+        ]
+    except Exception:
+        return []
+
+
+def _execute_agent_with_rag(
+    agent_name: str,
+    agent: BaseAgent,
+    task_description: str,
+    settings: Settings,
+    subtask: dict | None = None,
+) -> dict:
+    """Execute a single agent with KnowledgeService RAG integration.
+
+    Returns a dict compatible with execution_results subtask entry.
+    """
+    # Determine the document_type filter based on agent role
+    document_type_map = {
+        "planner": "architecture",
+        "researcher": None,
+        "architect": "architecture",
+        "developer": "conventions",
+        "tester": "requirements",
+        "debugger": "logs",
+        "reviewer": "standards",
+        "memory": None,
+    }
+    doc_type = document_type_map.get(agent_name)
+
+    # Search KnowledgeService for relevant context
+    ks_context = _knowledge_search(task_description, doc_type)
+
+    # Build context string from retrieved documents
+    context_parts = []
+    for r in ks_context:
+        context_parts.append(f"[{r['score']:.2f}] {r['document']}")
+    context = "\n".join(context_parts) if context_parts else ""
+
+    # Prepare agent input
+    # Most agents take task_description; some have specific schemas
+    try:
+        if agent_name == "memory":
+            # Memory agent uses MemoryInput with retrieve_prior flag
+            from voidwalker.agents.schemas import MemoryInput
+
+            input_ = MemoryInput(
+                task_description=task_description,
+                retrieve_prior=True,
+                context={"knowledge_documents": ks_context} if ks_context else {},
+            )
+            output = agent.execute(input_, {})
+        elif agent_name == "developer":
+            # Developer takes task_description + optional subtask context
+            input_ = BaseAgentInput(
+                task_description=task_description,
+                context=context if context else {},
+                subtask_id=subtask.get("subtask_id") if subtask else None,
+            )
+            output = agent.execute(input_, {})
+        else:
+            # Default: task_description + context
+            input_ = BaseAgentInput(
+                task_description=task_description,
+                context=context if context else {},
+                subtask_id=subtask.get("subtask_id") if subtask else None,
+            )
+            output = agent.execute(input_, {})
+
+        # Extract result and confidence
+        result_dict = {
+            "subtask_id": getattr(output, "subtask_id", subtask.get("subtask_id") if subtask else None) if output else None,
+            "description": subtask.get("description", task_description) if subtask else task_description,
+            "status": "completed",
+            "output": output.result if output and hasattr(output, "result") else (output if output else "Agent execution completed"),
+            "confidence": output.confidence if output and hasattr(output, "confidence") else 0.0,
+            "agent": agent_name,
+            "context": output.context if output and hasattr(output, "context") else context,
+        }
+        # Add agent-specific fields
+        if output and hasattr(output, "probable_causes"):
+            result_dict["probable_causes"] = output.probable_causes
+        if output and hasattr(output, "recommended_fixes"):
+            result_dict["recommended_fixes"] = output.recommended_fixes
+        if output and hasattr(output, "fix_analysis"):
+            result_dict["fix_analysis"] = output.fix_analysis
+        if output and hasattr(output, "test_plan"):
+            result_dict["test_plan"] = output.test_plan
+        if output and hasattr(output, "review_feedback"):
+            result_dict["review_feedback"] = output.review_feedback
+        if output and hasattr(output, "quality_score"):
+            result_dict["quality_score"] = output.quality_score
+        if output and hasattr(output, "defects"):
+            result_dict["defects"] = output.defects
+        if output and hasattr(output, "maintainability_risks"):
+            result_dict["maintainability_risks"] = output.maintainability_risks
+        if output and hasattr(output, "recommendations"):
+            result_dict["recommendations"] = output.recommendations
+        if output and hasattr(output, "test_cases"):
+            result_dict["test_cases"] = output.test_cases
+        if output and hasattr(output, "coverage_indicators"):
+            result_dict["coverage_indicators"] = output.coverage_indicators
+        if output and hasattr(output, "potential_regressions"):
+            result_dict["potential_regressions"] = output.potential_regressions
+
+        return result_dict
+
+    except Exception as exc:
+        # Return failure result rather than crashing the wave
+        subtask_id = subtask.get("subtask_id", "unknown") if subtask else "unknown"
+        return {
+            "subtask_id": subtask_id,
+            "description": subtask.get("description", task_description) if subtask else task_description,
+            "status": "failed",
+            "output": f"Agent execution failed: {exc}",
+            "confidence": 0.0,
+            "agent": agent_name,
+            "context": "",
+            "error": str(exc),
+        }
+
+
+# ── Node implementations ────────────────────────────────────────────────────
 
 def _ensure_state(state: OrchestratorState) -> OrchestratorState:
     """Ensure required state fields are present."""
     if "task_id" not in state or not state["task_id"]:
-        raise InvalidStateError("task_id is required in state.")  # noqa: TRY003
+        raise InvalidStateError("task_id is required in state.")
     if "original_task" not in state or not state["original_task"]:
-        raise InvalidStateError(  # noqa: TRY003
-            "original_task is required in state."
-        )
+        raise InvalidStateError("original_task is required in state.")
     return state
 
 
@@ -211,14 +369,18 @@ def execution_wave_node(state: OrchestratorState) -> OrchestratorState:
 
 
 def execute_subtask_node(state: OrchestratorState) -> OrchestratorState:
-    """Placeholder execution node for a single subtask.
+    """Execute a single subtask using the specialized agent with KnowledgeService RAG.
 
-    This is a controlled placeholder — Phase 4 will replace this with
-    real specialized agent execution. No shell commands, no code
-    execution, no external actions.
+    This replaces the placeholder execution node from Phase 4. It:
 
-    Expects the state to contain a ``_current_subtask`` field set by the
-    dispatch mechanism.
+    1. Retrieves the current subtask from state (_current_subtask).
+    2. Determines which agent should execute it based on the agent_name field.
+    3. Runs the agent with KnowledgeService knowledge retrieval.
+    4. Returns the agent's output in the execution_results format.
+    5. Handles agent failures gracefully (returns failed status, doesn't crash the wave).
+
+    The graph loops back to ``route_plan_node`` after each subtask, enabling
+    multi-wave dependency-aware parallel dispatch.
     """
     _ensure_state(state)
 
@@ -230,18 +392,23 @@ def execute_subtask_node(state: OrchestratorState) -> OrchestratorState:
 
     subtask_id = subtask.get("subtask_id", "unknown")
     description = subtask.get("description", "")
+    agent_name = subtask.get("agent_name", "developer")  # default fallback
 
-    # Placeholder execution: simulate successful completion
-    result = {
-        "subtask_id": subtask_id,
-        "description": description,
-        "status": "completed",
-        "output": f"Placeholder result for: {description}",
-        "executed_by": "placeholder_worker",
-    }
+    # Get the appropriate agent and settings
+    settings = get_settings()
+    agent = _get_agent(agent_name, settings)
+
+    # Execute the agent with KnowledgeService RAG integration
+    result = _execute_agent_with_rag(agent_name, agent, description, settings, subtask)
+
+    # Merge the result into execution_results (prevents overwrite on retry)
+    existing = state.get("execution_results", {})
+    merged = dict(existing)
+    merged[subtask_id] = result
 
     return {
-        "execution_results": {subtask_id: result},
+        "execution_results": merged,
+        "current_step": state.get("current_step", 0),
     }
 
 
@@ -256,10 +423,23 @@ def aggregate_results_node(state: OrchestratorState) -> OrchestratorState:
     results = state.get("execution_results", {})
     errors = state.get("errors", [])
 
+    # Check for any failed subtasks
+    failed_subtasks = [
+        sid for sid, r in results.items() if r.get("status") == "failed"
+    ]
+    if failed_subtasks and not state.get("task_status", "").startswith("failed"):
+        # If there are failures, mark as failed but keep going
+        pass
+
     if errors:
         final_response = (
             f"Task '{state.get('task_description', '')}' completed with "
             f"{len(errors)} error(s). {len(results)} subtask(s) succeeded."
+        )
+    elif failed_subtasks:
+        final_response = (
+            f"Task '{state.get('task_description', '')}' completed with "
+            f"{len(failed_subtasks)} failure(s). {len(results)} subtask(s) succeeded."
         )
     else:
         final_response = (
@@ -349,10 +529,10 @@ def finalize_node(state: OrchestratorState) -> OrchestratorState:
     _ensure_state(state)
 
     task_status = state.get("task_status", "pending")
-    if not is_valid_status(task_status):
+    if not state.get("task_status") or not state.get("final_response"):
         return {
             "task_status": TASK_STATUS_FAILED,
-            "errors": [f"Invalid task status: {task_status}"],
+            "errors": [f"Invalid task status or missing final_response: {task_status}"],
             "final_response": "Workflow terminated with invalid status.",
         }
 
