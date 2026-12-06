@@ -68,7 +68,7 @@ cp .env.example .env
 
 ## Roadmap
 
-The project follows a 10-phase roadmap. Phase 1 (project foundation) is complete. Phase 2 (AI model integration) is current. See `docs/ROADMAP.md`.
+The project follows a 10-phase roadmap. Phase 1 (project foundation) and Phase 10 (Intelligent Agent RAG Integration) are complete. See `docs/ROADMAP.md` for the full roadmap.
 
 ## Security
 

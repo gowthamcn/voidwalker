@@ -9,6 +9,9 @@ planning engine.
 It integrates with the existing LangGraph orchestrator by producing
 output that flows through the existing reducer-based state update
 mechanism.
+
+Also integrates KnowledgeService for retrieving relevant architecture
+knowledge, previous plans, and project requirements.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from voidwalker.agents.schemas import (
     PlannerAgentOutput,
 )
 from voidwalker.config import Settings  # noqa: PLC0415
+from voidwalker.knowledge_service import KnowledgeService, KnowledgeSearchFilter
 from voidwalker.orchestrator.planner import Planner, TaskAnalysis, create_model  # noqa: F401 — imported for type compatibility and _call_planner
 from voidwalker.orchestrator.state import OrchestratorState
 
@@ -58,6 +62,11 @@ class PlannerAgent(BaseAgent):
 
         Uses the Phase 2 planner factory to produce a structured plan,
         then maps the result into the agent output schema.
+
+        Integrates KnowledgeService to retrieve relevant architecture
+        knowledge, previous plans, and project requirements that inform
+        task decomposition. Retrieved documents are injected as context
+        into the planning process.
         """
         # Validate input
         if not self.validate_input(input_):
@@ -70,6 +79,28 @@ class PlannerAgent(BaseAgent):
             else Settings()
         )
         self._get_model(settings)
+
+        # Integrate KnowledgeService: retrieve relevant context for planning
+        try:
+            ks = KnowledgeService()
+            # Search for architecture and project knowledge relevant to task decomposition
+            filter_meta = KnowledgeSearchFilter(
+                document_type="architecture",
+            )
+            context_results = ks.search(
+                f"task decomposition and planning for: {input_.task_description}",
+                k=3,
+                filter=filter_meta,
+            )
+            # Extract document texts for context injection
+            context_parts = []
+            for r in context_results:
+                if r.document and r.document.strip():
+                    context_parts.append("[" + str(r.score) + "] " + r.document.strip())
+            planning_context = "\n".join(context_parts) if context_parts else ""
+        except Exception:
+            # If KnowledgeService fails, continue without context
+            planning_context = ""
 
         try:
             # Use the existing planner to produce a structured plan
@@ -95,6 +126,8 @@ class PlannerAgent(BaseAgent):
                 subtask_id=input_.subtask_id,
                 # Populate the structured subtasks from the planner result
                 **({"subtasks": plan_result} if isinstance(plan_result, dict) else {}),
+                # Include planning context from knowledge retrieval
+                context=planning_context,
             )
 
         except Exception as exc:

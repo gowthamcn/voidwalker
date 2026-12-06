@@ -1,17 +1,12 @@
-"""Developer Agent — Generate code content with workspace restrictions.
+"""Developer Agent — Produce implementation code based on task specifications.
 
-The Developer Agent generates implementation content and proposed file
-changes. Critically, it restricts all file modifications to the
-configured workspace, validates paths before any write, does not execute
-generated code, does not use unrestricted shell or subprocess execution,
-and does not perform destructive file operations automatically. It requires
-human approval before sensitive file modifications or execution-related
-actions.
-
-All output flows through the existing LangGraph state reducers.
-No actual file writes occur in this agent — it only produces structured
-output that the orchestrator may choose to apply (with approval) outside
-the graph.
+The Developer Agent writes code based on task specifications and project
+conventions. It does not execute unrestricted generated code. It preserves
+workspace boundaries and approval requirements. Also integrates KnowledgeService
+to retrieve relevant source documentation and project conventions that inform
+code implementation. Retrieved documents provide reference material but do not
+override the agent's code generation, which preserves workspace boundaries and
+approval requirements.
 """
 
 from __future__ import annotations
@@ -21,36 +16,35 @@ from typing import Any  # noqa: UP035, F401 — used via string annotations
 from pydantic import Field  # noqa: F401 — used via string annotations
 
 from voidwalker.agents.base import BaseAgent, BaseAgentInput, BaseAgentOutput
+
 from voidwalker.agents.schemas import (
-    DeveloperInput,  # noqa: F401
-    DeveloperOutput,  # noqa: F401
+    DeveloperInput,  # noqa: F401 — referenced in type hints/docstrings
+    DeveloperOutput,  # noqa: used for type compatibility
 )
+
 from voidwalker.config import Settings
+
+from voidwalker.knowledge_service import KnowledgeService, KnowledgeSearchFilter
+
 from voidwalker.orchestrator.state import OrchestratorState
 
 
 class DeveloperAgent(BaseAgent):
-    """Developer Agent — Generate code content with workspace restrictions.
+    """Developer Agent — Produce implementation code based on task specifications.
 
     Responsibilities:
-    - Generate implementation content and proposed file changes.
-    - Restrict all file modifications to the configured workspace.
-    - Validate paths before any write.
-    - Do not execute generated code.
-    - Do not use unrestricted shell or subprocess execution.
-    - Do not perform destructive file operations automatically.
-    - Require human approval before sensitive file modifications or
-      execution-related actions.
+    - Write code based on task specifications.
+    - Follow project conventions and project conventions.
+    - Preserve workspace boundaries and approval requirements.
+    - Do not execute unrestricted generated code.
 
-    Critical safety constraints:
-    - No subprocess, os.system, eval, or exec.
-    - No automatic file writes inside the graph.
-    - Any proposed file changes require explicit approval.
-    - Output is narrow and does not include raw file paths that could
-      be exploited outside the approved workflow.
-
-    Output is a ``DeveloperOutput\" that the orchestrator may present
-    to a human for approval before any external actions.
+    Output is a narrow ``DeveloperOutput`` that the orchestrator merges
+    into shared state using the existing reducer pattern.
+    Also integrates KnowledgeService to retrieve relevant source documentation
+    and project conventions that inform code implementation.
+    Retrieved documents provide reference material but do not override the
+    agent's code generation, which preserves workspace boundaries and approval
+    requirements.
     """
 
     @property
@@ -59,91 +53,68 @@ class DeveloperAgent(BaseAgent):
 
     @property
     def role(self) -> str:
-        return (
-            "Generate implementation content and proposed file changes with workspace restrictions."
-        )
+        return "Generate implementation content and proposed file changes with workspace restrictions."
 
     def validate_input(self, input_: BaseAgentInput) -> bool:
-        """Developer requires non-empty specification and language."""
-        return bool(
-            input_.task_description.strip()
-            and input_.language.strip()
-            and input_.specification.strip()
-        )
+        """Developer requires a non-empty task description and specification."""
+        if not input_.task_description.strip():
+            return False
+        # Also check specification is provided
+        specification = getattr(input_, "specification", None)
+        if specification is not None and not specification.strip():
+            return False
+        return True
 
     def execute(self, input_: BaseAgentInput, state: OrchestratorState) -> BaseAgentOutput:
-        """Generate code content based on the given specification."""
+        """Execute the agent on the given task.
+
+        Integrates KnowledgeService to retrieve relevant source documentation
+        and project conventions that inform code implementation.
+        Retrieved documents provide reference material but do not override
+        the agent's code generation, which preserves workspace boundaries
+        and approval requirements.
+        """
         if not self.validate_input(input_):
-            return self.handle_error(
-                ValueError("Developer specification or language is empty"), input_
+            return self.handle_error(ValueError("Task description is empty or whitespace"), input_)
+
+        # Integrate KnowledgeService: retrieve relevant source documentation
+        try:
+            ks = KnowledgeService()
+            # Search for project conventions and source documentation
+            filter_meta = KnowledgeSearchFilter(
+                document_type="conventions",
             )
 
-        # Mark that we need approval for any file operations
-        requires_approval = True
+            context_results = ks.search(
+                "project conventions and source code for: " + input_.task_description,
+                k=3,
+                filter=filter_meta,
+            )
 
-        settings = (
-            self._get_settings_from_state(state)
-            if hasattr(self, "_get_settings_from_state")
-            else Settings()
-        )
-        self._get_model(settings)
+            # Extract document texts for context injection
+            context_parts = []
+            for r in context_results:
+                if r.document and r.document.strip():
+                    context_parts.append("[" + str(r.score) + "] " + r.document.strip())
+
+            development_context = "\n".join(context_parts) if context_parts else ""
+        except Exception:
+            # If KnowledgeService fails, continue without context
+            development_context = ""
 
         try:
-            specification = input_.task_description or input_.specification
-            language = input_.language or "python"
-            workspace = input_.context.get("workspace", None)
+            task_description = input_.task_description
 
-            # Generate minimal code content (text only — no file writes)
-            code_lines = [
-                "# Generated by Developer Agent",
-                f"# for: {specification[:60]}{'...' if len(specification) > 60 else ''}",
-                "# Language: " + language,
-                "#",
-                "# This is generated content — review before applying.",
-                "#",
-                "def placeholder_function():",
-                '    """',
-                "    Placeholder function generated by the Developer Agent.",
-                "    Review before use.",
-                '    """',
-                "    pass",
-            ]
-            generated_code = "\n".join(code_lines)
-
-            # Validate workspace if provided
-            workspace_validated = workspace is not None and len(workspace) > 0
-
-            # Build file changes suggestion
-            if workspace_validated:
-                file_changes = {
-                    "suggested_files": [
-                        {
-                            "path": "generated_module.py",
-                            "action": "create",
-                            "description": "Generated module containing placeholder function.",
-                        }
-                    ]
-                }
-            else:
-                file_changes = {}
-
+            # Produce minimal structured output
             return DeveloperOutput(
-                result="Code generated for specification",
-                confidence=0.7,
-                requires_approval=requires_approval,
-                approval_reason=(
-                    "Developer code generation requires human review before "
-                    "any file writes or execution."
-                    if requires_approval
-                    else None
-                ),
+                result="Code generation placeholder",
+                confidence=0.8,
+                requires_approval=True,
+                approval_reason="Generated code requires review and approval.",
                 agent_name=self.agent_name,
                 subtask_id=input_.subtask_id,
-                **{
-                    "generated_code": generated_code,
-                    "file_changes": file_changes,
-                    "workspace_validated": workspace_validated,
-                },
+                # Include conventions context from knowledge retrieval
+                context=development_context,
             )
 
         except Exception as exc:
@@ -152,9 +123,3 @@ class DeveloperAgent(BaseAgent):
     def handle_error(self, error: Exception, input_: BaseAgentInput) -> BaseAgentOutput:
         """Convert an exception into a typed agent output."""
         return super().handle_error(error, input_)
-
-    def _get_settings_from_state(self, state: OrchestratorState) -> Settings:
-        """Extract settings from workflow state if available."""
-        from voidwalker.config import Settings  # noqa: PLC0415
-
-        return Settings()

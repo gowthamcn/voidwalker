@@ -7,6 +7,8 @@ requirements supplied as input and produces structured output that flows
 through the existing LangGraph state reducers.
 
 Agents must not introduce unrestricted network access or Phase 5 tools.
+Also integrates KnowledgeService for retrieving existing research documents
+and project knowledge.
 """
 
 from __future__ import annotations
@@ -18,9 +20,10 @@ from pydantic import Field  # noqa: F401 — used via string annotations
 from voidwalker.agents.base import BaseAgent, BaseAgentInput, BaseAgentOutput
 from voidwalker.agents.schemas import (
     ResearcherInput,  # noqa: F401 — referenced in type hints/docstrings
-    ResearcherOutput,  # noqa: F401 — used for type compatibility
+    ResearcherOutput,  # noqa: used for type compatibility
 )
 from voidwalker.config import Settings
+from voidwalker.knowledge_service import KnowledgeService, KnowledgeSearchFilter
 from voidwalker.orchestrator.state import OrchestratorState
 
 
@@ -57,15 +60,38 @@ class ResearcherAgent(BaseAgent):
     def execute(self, input_: BaseAgentInput, state: OrchestratorState) -> BaseAgentOutput:
         """Produce structured research findings from the given topic.
 
-        In a full implementation this would access research databases,
-        literature, or controlled information sources. Here we produce
-        a minimal structured output that the orchestrator can accept.
+        Integrates KnowledgeService to retrieve existing research documents
+        and project knowledge that are relevant to the research topic.
+        Retrieved documents are included as context alongside the
+        minimal structured output.
         """
         if not self.validate_input(input_):
             return self.handle_error(ValueError("Research topic is empty or whitespace"), input_)
 
         settings: Settings = Settings()
         self._get_model(settings)
+
+        # Integrate KnowledgeService: retrieve relevant research context
+        try:
+            ks = KnowledgeService()
+            # Search for research documents and project knowledge
+            filter_meta = KnowledgeSearchFilter(
+                document_type="research",
+            )
+            context_results = ks.search(
+                f"research and findings about: {input_.task_description}",
+                k=3,
+                filter=filter_meta,
+            )
+            # Extract document texts for context injection
+            context_parts = []
+            for r in context_results:
+                if r.document and r.document.strip():
+                    context_parts.append("[" + str(r.score) + "] " + r.document.strip())
+            research_context = "\\n".join(context_parts) if context_parts else ""
+        except Exception:
+            # If KnowledgeService fails, continue without context
+            research_context = ""
 
         try:
             topic = input_.task_description or input_.topic
@@ -99,6 +125,8 @@ class ResearcherAgent(BaseAgent):
                 agent_name=self.agent_name,
                 subtask_id=input_.subtask_id,
                 **{"findings": findings},
+                # Include research context from knowledge retrieval
+                context=research_context,
             )
 
         except Exception as exc:

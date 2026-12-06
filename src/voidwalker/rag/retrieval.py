@@ -38,8 +38,13 @@ def retrieve_knowledge(
     if vector_store is None:
         return []
 
+    # Generate query embedding using Ollama
+    from voidwalker.rag.embeddings import SimpleEmbedding
+    embedder = SimpleEmbedding(model_name=vector_store._embedding_model, base_url=vector_store._base_url)
+    query_embedding = embedder.embed(query)
+
     results = vector_store.similarity_search(
-        query=query,
+        query_embedding=query_embedding,
         k=k,
         filter_metadata=filter_metadata,
     )

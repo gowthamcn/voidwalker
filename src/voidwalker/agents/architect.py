@@ -12,9 +12,9 @@ structured proposals and specifications.
 
 from __future__ import annotations
 
-from typing import Any  # noqa: UP035, F401 — used via string annotations
+from typing import Any
 
-from pydantic import Field  # noqa: F401 — used via string annotations
+from pydantic import Field
 
 from voidwalker.agents.base import BaseAgent, BaseAgentInput, BaseAgentOutput
 from voidwalker.agents.schemas import (
@@ -22,6 +22,7 @@ from voidwalker.agents.schemas import (
     ArchitectOutput,  # noqa: F401
 )
 from voidwalker.config import Settings
+from voidwalker.knowledge_service import KnowledgeService, KnowledgeSearchFilter
 from voidwalker.orchestrator.state import OrchestratorState
 
 
@@ -36,6 +37,10 @@ class ArchitectAgent(BaseAgent):
 
     Output flows through the existing LangGraph state reducers.
     Agents must not modify files or execute code.
+    Also integrates KnowledgeService to retrieve relevant architecture
+    documentation and project conventions that inform architecture proposals.
+    Retrieved documents provide reference material but do not override
+    the architect's independent assessment.
     """
 
     @property
@@ -55,35 +60,59 @@ class ArchitectAgent(BaseAgent):
         )
 
     def execute(self, input_: BaseAgentInput, state: OrchestratorState) -> BaseAgentOutput:
-        """Produce an architecture proposal based on the given requirements."""
+        """Produce an architecture proposal based on the given requirements.
+
+        Integrates KnowledgeService to retrieve relevant architecture
+        documentation and project conventions that inform the architecture
+        proposal. Retrieved documents provide reference material but do not
+        override the architect's independent assessment.
+        """
         if not self.validate_input(input_):
-            return self.handle_error(
-                ValueError("Architect requirements are empty or whitespace"), input_
+            return self.handle_error(ValueError("Architect requirements are empty or whitespace"), input_)
+
+        # Integrate KnowledgeService: retrieve relevant architecture context
+        try:
+            ks = KnowledgeService()
+            # Search for architecture documentation and project conventions
+            filter_meta = KnowledgeSearchFilter(
+                document_type="architecture",
             )
+            context_results = ks.search(
+                "architecture and design patterns for: " + input_.task_description,
+                k=3,
+                filter=filter_meta,
+            )
+            # Extract document texts for context injection
+            context_parts = []
+            for r in context_results:
+                if r.document and r.document.strip():
+                    context_parts.append("[" + str(r.score) + "] " + r.document.strip())
+            architecture_context = "\\n".join(context_parts) if context_parts else ""
+        except Exception:
+            # If KnowledgeService fails, continue without context
+            architecture_context = ""
 
         settings: Settings = Settings()
         self._get_model(settings)
 
         try:
-            requirements = (
-                input_.requirements if hasattr(input_, "requirements") else input_.task_description
-            )
+            requirements = input_.requirements if hasattr(input_, "requirements") else input_.task_description
 
             # Produce minimal structured architecture output
-            components: dict[str, Any] = {
+            components = {
                 "compute": "Backend services and compute resources",
                 "storage": "Data persistence layer",
                 "api": "Service communication interfaces",
                 "network": "Internal and external network boundaries",
             }
 
-            data_flows: dict[str, Any] = {
+            data_flows = {
                 "inbound": "External requests entering the system",
                 "outbound": "System responses leaving the system",
                 "internal": "Component-to-component communication",
             }
 
-            risks_tradeoffs: dict[str, Any] = {
+            risks_tradeoffs = {
                 "identified_risks": [
                     "Technology lock-in",
                     "Scalability limitations",
@@ -93,12 +122,14 @@ class ArchitectAgent(BaseAgent):
             }
 
             return BaseAgentOutput(
-                result=f"Architecture proposal produced for: {requirements[:60]}{'...' if len(requirements) > 60 else ''}",
+                result="Architecture proposal produced for: " + requirements[:60] + ("..." if len(requirements) > 60 else ""),
                 confidence=0.85,
                 requires_approval=False,
                 approval_reason=None,
                 agent_name=self.agent_name,
                 subtask_id=input_.subtask_id,
+                # Include architecture context from knowledge retrieval
+                context=architecture_context,
                 **{
                     "components": components,
                     "data_flows": data_flows,

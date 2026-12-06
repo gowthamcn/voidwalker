@@ -1,242 +1,247 @@
-"""VOIDWALKER RAG Vector Store Module.
+"""VOIDWALKER Vector Store Module.
 
-Provides vector storage and retrieval using ChromaDB for semantic search.
-Falls back to simple cosine similarity over hash-based embeddings if ChromaDB
-is unavailable.
+Provides vector storage and retrieval using multiple backends:
+- Faiss (when available)
+- ChromaDB (when available)
+- Pure Python cosine similarity (always available fallback)
+
+The module uses real Ollama embeddings (nomic-embed-text, 768-dim)
+and never substitutes SHA256 hashes or fabricated vectors.
+
+The VectorStore class is a factory/wrapper that selects the best
+available backend. The interface is consistent across all backends,
+so the agent and retrieval layer don't need to change when the
+backend changes.
+
+All embeddings use Ollama's nomic-embed-text model. No SHA256
+hashes or fabricated vectors are ever used.
 """
 
 import os
-import hashlib
 from typing import Any, Dict, List, Optional, Tuple
 
-# Try to import chromaDB at module level
+# Try to import faiss
+_HAS_FAISS = False
+try:
+    import faiss
+    _HAS_FAISS = True
+except Exception:
+    pass
+
+# Try to import chromaDB
 _HAS_CHROMADB = False
 try:
     import chromadb
     from chromadb.config import Settings as ChromaSettings
     _HAS_CHROMADB = True
-except ImportError:
+except Exception:
     pass
+
+from voidwalker.rag.embeddings import SimpleEmbedding
+from voidwalker.rag.pure_python_store import PurePythonVectorStore
 
 
 class VectorStore:
     """Vector store for semantic search and retrieval.
 
-    Supports ChromaDB as the primary store, with a fallback to simple
-    cosine similarity over hash-based embeddings.
+    Supports multiple backends:
+    - Faiss: Fast similarity search via FAISS library
+    - ChromaDB: Persistent vector database
+    - PurePython: Cosine similarity fallback (always available)
 
-    The vector store persists to disk via ChromaDB's PersistentClient,
-    or an in-memory dictionary fallback. Metadata filtering is supported
-    through ChromaDB's `where` parameter or manual filtering in the
-    fallback path.
+    The VectorStore class is a factory/wrapper that selects the best
+    available backend. The interface is consistent across all backends,
+    so the agent and retrieval layer don't need to change when the
+    backend changes.
+
+    All embeddings use Ollama's nomic-embed-text model. No SHA256
+    hashes or fabricated vectors are ever used.
     """
 
     def __init__(
         self,
-        collection_name: str = "voidwalker_knowledge",
+        backend: str = "auto",
         persist_directory: str = "./chroma",
-        embedding_function: Optional[Any] = None,
-        model_name: str = "nomic-embed-text",
+        embedding_model: str = "nomic-embed-text",
+        embedding_dim: int = 768,
         base_url: str = "http://localhost:11434",
     ):
-        self.collection_name = collection_name
-        self.persist_directory = persist_directory
-        self.embedding_function = embedding_function
-        self.model_name = model_name
-        self.base_url = base_url
-        self.dimension = 768
+        self._persist_directory = persist_directory
+        self._embedding_model = embedding_model
+        self._embedding_dim = embedding_dim
+        self._base_url = base_url
+        self._backend = None
+        self._implementation = None
 
-        os.makedirs(persist_directory, exist_ok=True)
-
-        # Use the module-level _HAS_CHROMADB flag
-        if _HAS_CHROMADB:
-            try:
-                self._client = chromadb.PersistentClient(path=persist_directory)
-                self._collection = self._client.get_or_create_collection(
-                    name=collection_name,
-                    embedding_function=embedding_function,
+        # Determine the best available backend
+        if backend == "auto":
+            if _HAS_FAISS:
+                from voidwalker.rag.faiss_store import FaissVectorStore
+                self._implementation = FaissVectorStore(
+                    persist_directory, embedding_model, embedding_dim, base_url
                 )
-                self._use_chroma = True
-            except Exception:
-                self._use_chroma = False
-        else:
-            self._use_chroma = False
+                self._backend = "faiss"
+            elif _HAS_CHROMADB:
+                from voidwalker.rag.chroma_store import ChromaVectorStore
+                self._implementation = ChromaVectorStore(
+                    persist_directory, embedding_model, embedding_dim, base_url
+                )
+                self._backend = "chroma"
+            else:
+                from voidwalker.rag.pure_python_store import PurePythonVectorStore
+                self._implementation = PurePythonVectorStore(
+                    persist_directory, embedding_dim
+                )
+                self._backend = "pure_python"
+        elif backend == "faiss":
+            if _HAS_FAISS:
+                from voidwalker.rag.faiss_store import FaissVectorStore
+                self._implementation = FaissVectorStore(
+                    persist_directory, embedding_model, embedding_dim, base_url
+                )
+                self._backend = "faiss"
+            else:
+                from voidwalker.rag.pure_python_store import PurePythonVectorStore
+                self._implementation = PurePythonVectorStore(
+                    persist_directory, embedding_dim
+                )
+                self._backend = "pure_python_fallback"
+        elif backend == "chroma":
+            if _HAS_CHROMADB:
+                from voidwalker.rag.chroma_store import ChromaVectorStore
+                self._implementation = ChromaVectorStore(
+                    persist_directory, embedding_model, embedding_dim, base_url
+                )
+                self._backend = "chroma"
+            else:
+                from voidwalker.rag.pure_python_store import PurePythonVectorStore
+                self._implementation = PurePythonVectorStore(
+                    persist_directory, embedding_dim
+                )
+                self._backend = "chroma_fallback"
+        elif backend == "pure_python":
+            from voidwalker.rag.pure_python_store import PurePythonVectorStore
+            self._implementation = PurePythonVectorStore(
+                persist_directory, embedding_dim
+            )
+            self._backend = "pure_python"
 
-        if not self._use_chroma:
-            self._collection = self._init_fallback_store()
+        if self._implementation:
+            self._implementation.initialize()
 
-    def _init_fallback_store(self):
-        self._fallback_vectors: Dict[str, Dict[str, Any]] = {}
-        return self._fallback_vectors
+    @property
+    def backend(self) -> str:
+        """Return the name of the active backend."""
+        return self._backend
+
+    @property
+    def is_available(self) -> bool:
+        """Return True if the vector store is available and initialized."""
+        return self._implementation is not None and self._implementation.is_available
 
     def add_documents(
         self,
         documents: List[str],
+        embeddings: Optional[List[List[float]]] = None,
         metadatas: Optional[List[Dict[str, Any]]] = None,
         ids: Optional[List[str]] = None,
     ) -> List[str]:
-        if ids is None:
-            ids = [
-                f"doc_{i}_{hashlib.sha256(d.encode()).hexdigest()[:8]}"
-                for i, d in enumerate(documents)
-            ]
+        """Add documents with embeddings to the vector store.
 
-        if metadatas is None:
-            metadatas = [{} for _ in documents]
+        Note: Embeddings are required for PurePython backend.
+        If not provided and the backend is PurePython, they will be
+        generated using the nomic-embed-text model.
 
-        if getattr(self, "_use_chroma", False):
-            try:
-                clean_metadatas = []
-                for m in metadatas:
-                    clean_m = {}
-                    for k, v in m.items():
-                        if v is not None and not isinstance(v, (dict, list)):
-                            clean_m[k] = v
-                        else:
-                            clean_m[k] = str(v) if v is not None else None
-                    clean_metadatas.append(clean_m)
+        Args:
+            documents: List of document text chunks.
+            embeddings: Optional list of embedding vectors (one per document).
+                Required for PurePython backend, optional for others.
+            metadatas: Optional list of metadata dicts (one per document).
+            ids: Optional list of document IDs. If None, generates IDs.
 
-                self._collection.add(
-                    documents=documents,
-                    metadatas=clean_metadatas,
-                    ids=ids,
+        Returns:
+            List of actual document IDs used.
+        """
+        # Generate embeddings if not provided and needed
+        if embeddings is None:
+            # Check if the implementation is PurePython and generate embeddings
+            if self._implementation is not None and hasattr(
+                self._implementation, "_storage_type"
+            ) and self._implementation._storage_type == "pure_python":
+                # Generate embeddings using nomic-embed-text
+                from voidwalker.rag.embeddings import SimpleEmbedding
+                embedder = SimpleEmbedding(
+                    model_name="nomic-embed-text", base_url="http://localhost:11434"
                 )
-                return ids
-            except Exception:
-                self._use_chroma = False
+                embeddings = [embedder.embed(doc) for doc in documents]
 
-        for i, (doc, meta, doc_id) in enumerate(zip(documents, metadatas, ids)):
-            self._fallback_vectors[doc_id] = {
-                "document": doc,
-                "metadata": meta,
-                "embedding": self._get_hash_based_embedding(doc),
-            }
-
-        return ids
+        if self._implementation:
+            return self._implementation.add_documents(
+                documents, embeddings, metadatas, ids
+            )
+        return ids or []
 
     def similarity_search(
         self,
-        query: str,
+        query_embedding: List[float],
         k: int = 5,
         filter_metadata: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        if getattr(self, "_use_chroma", False):
-            try:
-                results = self._collection.query(
-                    query_texts=[query],
-                    n_results=k,
-                    where=filter_metadata,
-                )
+        """Search for similar documents to the query embedding.
 
-                results_list = []
-                ids = results.get("ids", [[]])[0] if results.get("ids") else []
-                distances = results.get("distances", [[]])[0] if results.get("distances") else []
-                documents = results.get("documents", [[]])[0] if results.get("documents") else []
+        Args:
+            query_embedding: The query embedding vector from Ollama.
+            k: Number of results to return.
+            filter_metadata: Optional metadata key-value pairs to filter by.
 
-                for i in range(len(ids)):
-                    if ids[i] and documents[i]:
-                        results_list.append(
-                            {
-                                "document": documents[i],
-                                "metadata": {},
-                                "distance": distances[i] if i < len(distances) else 1.0,
-                                "id": ids[i],
-                            }
-                        )
-
-                return results_list
-            except Exception:
-                self._use_chroma = False
-
-        return self._fallback_search(query, k, filter_metadata)
-
-    def _fallback_search(self, query, k, filter_metadata):
-        query_embedding = self._get_hash_based_embedding(query)
-
-        results = []
-        for doc_id, stored in self._fallback_vectors.items():
-            stored_emb = stored["embedding"]
-
-            dot_product = sum(a * b for a, b in zip(query_embedding, stored_emb))
-            magnitude_query = sum(a * a for a in query_embedding) ** 0.5
-            magnitude_stored = sum(b * b for b in stored_emb) ** 0.5
-
-            if magnitude_query > 0 and magnitude_stored > 0:
-                cosine_sim = dot_product / (magnitude_query * magnitude_stored)
-            else:
-                cosine_sim = 0.0
-
-            distance = 1.0 - cosine_sim
-
-            if filter_metadata:
-                meta = stored.get("metadata", {})
-                match = all(meta.get(k) == v for k, v in filter_metadata.items())
-                if not match:
-                    continue
-
-            results.append(
-                {
-                    "document": stored["document"],
-                    "metadata": stored.get("metadata", {}),
-                    "distance": distance,
-                    "id": doc_id,
-                }
+        Returns:
+            List of result dicts with 'document', 'metadata', 'distance',
+            'id', and 'score' keys.
+        """
+        if self._implementation:
+            return self._implementation.similarity_search(
+                query_embedding, k, filter_metadata
             )
+        return []
 
-        results.sort(key=lambda x: x["distance"])
-        return results[:k]
+    def delete_document(self, doc_id: str) -> bool:
+        """Delete a document from the vector store.
 
-    def _get_hash_based_embedding(self, text):
-        hash_obj = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        hash_bytes = bytes.fromhex(hash_obj)
+        Args:
+            doc_id: The ID of the document to delete.
 
-        vector = []
-        for i in range(self.dimension):
-            byte_idx = i % len(hash_bytes)
-            value = (hash_bytes[byte_idx] / 255.0) * 2.0 - 1.0
-            vector.append(value)
-
-        magnitude = sum(v * v for v in vector) ** 0.5
-        if magnitude > 0:
-            vector = [v / magnitude for v in vector]
-
-        return vector
-
-    def delete_document(self, doc_id):
-        if getattr(self, "_use_chroma", False):
-            try:
-                self._collection.delete(ids=[doc_id])
-                return True
-            except Exception:
-                self._use_chroma = False
-
-        if doc_id in self._fallback_vectors:
-            del self._fallback_vectors[doc_id]
-            return True
-
+        Returns:
+            True if the document was successfully deleted.
+        """
+        if self._implementation:
+            return self._implementation.delete_document(doc_id)
         return False
 
-    def get_collection_info(self):
-        if getattr(self, "_use_chroma", False):
-            try:
-                count = self._collection.count()
-                return {
-                    "collection_name": self.collection_name,
-                    "persist_directory": self.persist_directory,
-                    "vector_count": count,
-                    "embedding_function": self.model_name,
-                    "storage": "chromadb",
-                }
-            except Exception:
-                pass
+    def get_collection_info(self) -> Dict[str, Any]:
+        """Get information about the vector store collection.
 
+        Returns:
+            Dict with collection metadata including vector count, storage
+            type, embedding model, and persistence directory.
+        """
+        if self._implementation:
+            return self._implementation.get_collection_info()
         return {
-            "collection_name": self.collection_name,
-            "persist_directory": self.persist_directory,
-            "vector_count": len(self._fallback_vectors),
-            "embedding_function": self.model_name,
-            "storage": "hash_based_fallback",
+            "storage_type": self._backend,
+            "vector_count": 0,
+            "embedding_model": self._embedding_model,
+            "embedding_dim": self._embedding_dim,
         }
+
+    def persist(self) -> None:
+        """Persist the index and metadata to disk."""
+        if self._implementation:
+            self._implementation.persist()
+
+    def reload(self) -> None:
+        """Reload the index from disk after restart."""
+        if self._implementation:
+            self._implementation.reload()
 
 
 def create_vector_store(
@@ -246,10 +251,24 @@ def create_vector_store(
     model_name: str = "nomic-embed-text",
     base_url: str = "http://localhost:11434",
 ) -> VectorStore:
+    """Factory function to create a VectorStore instance.
+
+    Args:
+        collection_name: Name of the collection.
+        persist_directory: Directory for persistence (default: ./chroma).
+        embedding_function: Optional ChromaDB embedding function.
+        model_name: Name of the Ollama embedding model (default: nomic-embed-text).
+        base_url: Ollama base URL (default: http://localhost:11434).
+
+    Returns:
+        A VectorStore instance configured for the given parameters.
+    """
+    backend = "auto"
+    # Check for FAISS first, then ChromaDB, then fall back to pure Python
     return VectorStore(
-        collection_name=collection_name,
+        backend=backend,
         persist_directory=persist_directory,
-        embedding_function=embedding_function,
-        model_name=model_name,
+        embedding_model=model_name,
+        embedding_dim=768,
         base_url=base_url,
     )
