@@ -4,7 +4,8 @@ import os
 import sqlite3
 import threading
 import time
-from typing import Any
+import uuid
+from typing import Any, Optional
 
 
 class MemoryError(Exception):
@@ -12,6 +13,17 @@ class MemoryError(Exception):
 
 
 class MemoryDB:
+    """Persistent SQLite-backed task and conversation memory.
+
+    Features:
+    - Task lifecycle tracking (creation -> running -> completion/failure).
+    - Conversation history per task (agent activity).
+    - Survival across application restarts.
+    - User-scoped project isolation.
+    - WAL mode for concurrent read safety.
+    - No ORM dependency — pure SQL over sqlite3.
+    """
+
     def __init__(self, db_path: str = "./memory.db"):
         self._db_path = db_path
         self._lock = threading.Lock()
@@ -27,33 +39,46 @@ class MemoryDB:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(
-            "CREATE TABLE IF NOT EXISTS conversations "
-            "(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "CREATE TABLE IF NOT EXISTS conversations ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
             "task_id TEXT NOT NULL, "
+            "user_id TEXT NOT NULL, "
             "agent_name TEXT NOT NULL, "
             "role TEXT, "
             "content TEXT NOT NULL, "
             "timestamp REAL NOT NULL, "
-            "turn_number INTEGER NOT NULL);"
+            "turn_number INTEGER NOT NULL)"
         )
         self._conn.executescript(
-            "CREATE TABLE IF NOT EXISTS tasks "
-            "(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "CREATE TABLE IF NOT EXISTS tasks ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
             "task_id TEXT UNIQUE NOT NULL, "
+            "user_id TEXT NOT NULL, "
+            "project_id TEXT, "
+            "original_task TEXT NOT NULL, "
+            "task_description TEXT, "
             "status TEXT NOT NULL DEFAULT 'pending', "
-            "result TEXT, "
+            "execution_plan TEXT, "
+            "current_subtask TEXT, "
+            "subtask_status TEXT DEFAULT 'pending', "
+            "agent_activity TEXT DEFAULT '[]', "
+            "started_at REAL, "
+            "completed_at REAL, "
             "error TEXT, "
+            "result TEXT, "
             "output TEXT, "
+            "generated_artifacts TEXT DEFAULT '[]', "
             "created_at REAL NOT NULL, "
-            "updated_at REAL NOT NULL);"
+            "updated_at REAL NOT NULL)"
         )
+
     def close(self) -> None:
         with self._lock:
             if self._conn:
                 self._conn.close()
                 self._conn = None
 
-    def _execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+    def _execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor | None:
         with self._lock:
             if self._conn is None:
                 return None
@@ -61,78 +86,205 @@ class MemoryDB:
             try:
                 cursor.execute(sql, params)
                 self._conn.commit()
+                return cursor
             except sqlite3.Error:
                 self._conn.rollback()
-            else:
-                return cursor
+                return None
 
-    def record_conversation(
+    # ── Task lifecycle ────────────────────────────────────────────────
+
+    def create_task(
         self,
         task_id: str,
-        agent_name: str,
-        role: str,
-        content: str,
-        turn_number: int = 1,
+        user_id: str,
+        project_id: str | None,
+        original_task: str,
+        task_description: str,
     ) -> None:
+        """Register a new task in the persistent store."""
         self._execute(
-            "INSERT INTO conversations (task_id, agent_name, role, content, timestamp, turn_number) VALUES (?, ?, ?, ?, ?, ?)",
-            (task_id, agent_name, role, content, time.time(), turn_number),
-        )
-
-    def get_conversations(
-        self,
-        task_id: str | None = None,
-        agent_name: str | None = None,
-        limit: int = 100,
-    ) -> list[dict[str, Any]]:
-        if task_id and agent_name:
-            cursor = self._execute(
-                "SELECT * FROM conversations WHERE task_id = ? AND agent_name = ? ORDER BY turn_number LIMIT ?",
-                (task_id, agent_name, limit),
-            )
-        elif task_id:
-            cursor = self._execute(
-                "SELECT * FROM conversations WHERE task_id = ? ORDER BY turn_number LIMIT ?",
-                (task_id, limit),
-            )
-        elif agent_name:
-            cursor = self._execute(
-                "SELECT * FROM conversations WHERE agent_name = ? ORDER BY turn_number LIMIT ?",
-                (agent_name, limit),
-            )
-        else:
-            cursor = self._execute(
-                "SELECT * FROM conversations ORDER BY turn_number DESC LIMIT ?",
-                (limit,),
-            )
-        columns = [desc[0] for desc in cursor.description]
-        return [dict(zip(columns, row, strict=False)) for row in cursor.fetchall()]
-
-    def record_task(
-        self,
-        task_id: str,
-        status: str = "pending",
-        result: str | None = None,
-        error: str | None = None,
-        output: str | None = None,
-    ) -> None:
-        self._execute(
-            "INSERT INTO tasks (task_id, status, result, error, output, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (task_id, status, result, error, output, time.time(), time.time()),
+            (
+                "INSERT INTO tasks "
+                "(task_id, user_id, project_id, original_task, "
+                 "task_description, status, created_at, updated_at) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
+            (
+                task_id,
+                user_id,
+                project_id,
+                original_task,
+                task_description,
+                "pending",
+                time.time(),
+                time.time(),
+            ),
         )
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
+        """Retrieve a task by its unique ID."""
         cursor = self._execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
+        if cursor is None:
+            return None
         row = cursor.fetchone()
         if row is None:
             return None
         columns = [desc[0] for desc in cursor.description]
         return dict(zip(columns, row, strict=False))
 
-    def get_recent_tasks(self, limit: int = 20) -> list[dict[str, Any]]:
-        cursor = self._execute("SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,))
+    def update_task(
+        self,
+        task_id: str,
+        *,
+        status: str | None = None,
+        current_subtask: str | None = None,
+        subtask_status: str | None = None,
+        agent_activity: str | None = None,
+        error: str | None = None,
+        result: str | None = None,
+        output: str | None = None,
+        generated_artifacts: list[str] | None = None,
+        updated_at: bool = True,
+    ) -> None:
+        """Incrementally update a task's state."""
+        sets: list[str] = []
+        params: list[Any] = []
+
+        if status is not None:
+            sets.append("status = ?")
+            params.append(status)
+        if current_subtask is not None:
+            sets.append("current_subtask = ?")
+            params.append(current_subtask)
+        if subtask_status is not None:
+            sets.append("subtask_status = ?")
+            params.append(subtask_status)
+        if agent_activity is not None:
+            sets.append("agent_activity = ?")
+            params.append(agent_activity)
+        if error is not None:
+            sets.append("error = ?")
+            params.append(error)
+        if result is not None:
+            sets.append("result = ?")
+            params.append(result)
+        if output is not None:
+            sets.append("output = ?")
+            params.append(output)
+        if generated_artifacts is not None:
+            sets.append("generated_artifacts = ?")
+            params.append(generated_artifacts)
+        if updated_at:
+            sets.append("updated_at = ?")
+            params.append(time.time())
+
+        if not sets:
+            return
+
+        params.append(task_id)
+        sql = f"UPDATE tasks SET {', '.join(sets)} WHERE task_id = ?"
+        self._execute(sql, tuple(params))
+
+    # ── Conversation history ──────────────────────────────────────────
+
+    def record_conversation(
+        self,
+        task_id: str,
+        user_id: str,
+        agent_name: str,
+        role: str,
+        content: str,
+        turn_number: int = 1,
+    ) -> None:
+        """Record an agent's turn in a task's conversation history."""
+        self._execute(
+            (
+                "INSERT INTO conversations "
+                "(task_id, user_id, agent_name, role, content, timestamp, turn_number) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)"
+            ),
+            (task_id, user_id, agent_name, role, content, time.time(), turn_number),
+        )
+
+    def get_conversations(
+        self,
+        task_id: str | None = None,
+        user_id: str | None = None,
+        agent_name: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Retrieve conversation history, scoped by task and/or agent."""
+        base = "SELECT * FROM conversations WHERE 1=1"
+        params: list[Any] = []
+
+        if task_id:
+            base += " AND task_id = ?"
+            params.append(task_id)
+        if user_id:
+            base += " AND user_id = ?"
+            params.append(user_id)
+        if agent_name:
+            base += " AND agent_name = ?"
+            params.append(agent_name)
+
+        base += " ORDER BY turn_number LIMIT ?"
+        params.append(limit)
+
+        cursor = self._execute(base, tuple(params))
+        if cursor is None:
+            return []
         columns = [desc[0] for desc in cursor.description]
         return [dict(zip(columns, row, strict=False)) for row in cursor.fetchall()]
+
+    # ── Project-scoped task queries ──────────────────────────────────
+
+    def get_tasks_by_project(self, project_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        """Return tasks belonging to a project, most recent first."""
+        cursor = self._execute(
+            "SELECT * FROM tasks WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
+            (project_id, limit),
+        )
+        if cursor is None:
+            return []
+        columns = [desc[0] for desc in cursor.description]
+        return [dict(zip(columns, row, strict=False)) for row in cursor.fetchall()]
+
+    def get_recent_tasks(self, user_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent tasks, optionally filtered by user."""
+        base = "SELECT * FROM tasks WHERE 1=1"
+        params: list[Any] = []
+
+        if user_id:
+            base += " AND user_id = ?"
+            params.append(user_id)
+
+        base += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+
+        cursor = self._execute(base, tuple(params))
+        if cursor is None:
+            return []
+        columns = [desc[0] for desc in cursor.description]
+        return [dict(zip(columns, row, strict=False)) for row in cursor.fetchall()]
+
+    # ── Utility ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def _normalize_artifacts(val: Any) -> str:
+        """Serialize artifacts list to JSON string for SQLite storage."""
+        import json
+        if isinstance(val, list):
+            return json.dumps(val)
+        return json.dumps(val) if val else "[]"
+
+    @staticmethod
+    def _parse_artifacts(val: str) -> list[str]:
+        """Deserialize JSON string from SQLite back to list."""
+        import json
+        try:
+            return json.loads(val) if val else []
+        except (json.JSONDecodeError, TypeError):
+            return []
 
 
 def create_memory_db(db_path: str = "./memory.db") -> MemoryDB:
