@@ -1,35 +1,32 @@
 "use strict";
-var __importDefault = (this && this.__importDefault) || function (mod) {
-    return (mod && mod.__esModule) ? mod : { "default": mod };
-};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.router = void 0;
-const react_router_dom_1 = require("react-router-dom");
-const App_1 = __importDefault(require("./App"));
-const DashboardPage_1 = __importDefault(require("./pages/DashboardPage"));
-const TaskPlannerPage_1 = __importDefault(require("./pages/TaskPlannerPage"));
-const AgentMonitorPage_1 = __importDefault(require("./pages/AgentMonitorPage"));
-const ExecutionTimelinePage_1 = __importDefault(require("./pages/ExecutionTimelinePage"));
-const ApprovalCenterPage_1 = __importDefault(require("./pages/ApprovalCenterPage"));
-const ProjectWorkspacePage_1 = __importDefault(require("./pages/ProjectWorkspacePage"));
-const MemoryRAGPage_1 = __importDefault(require("./pages/MemoryRAGPage"));
-const DebuggingCenterPage_1 = __importDefault(require("./pages/DebuggingCenterPage"));
-const SettingsPage_1 = __importDefault(require("./pages/SettingsPage"));
-exports.router = (0, react_router_dom_1.createBrowserRouter)([
+var _reactRouterDom = require("react-router-dom");
+var _App = _interopRequireDefault(require("./App"));
+var _DashboardPage = _interopRequireDefault(require("./pages/DashboardPage"));
+var _TaskPlannerPage = _interopRequireDefault(require("./pages/TaskPlannerPage"));
+var _AgentMonitorPage = _interopRequireDefault(require("./pages/AgentMonitorPage"));
+var _ExecutionTimelinePage = _interopRequireDefault(require("./pages/ExecutionTimelinePage"));
+var _ApprovalCenterPage = _interopRequireDefault(require("./pages/ApprovalCenterPage"));
+var _ProjectWorkspacePage = _interopRequireDefault(require("./pages/ProjectWorkspacePage"));
+var _MemoryRAGPage = _interopRequireDefault(require("./pages/MemoryRAGPage"));
+var _DebuggingCenterPage = _interopRequireDefault(require("./pages/DebuggingCenterPage"));
+var _SettingsPage = _interopRequireDefault(require("./pages/SettingsPage"));
+function _interopRequireDefault(obj) { return obj && obj.__esModule ? obj : { default: obj }; }
+exports.router = (0, _reactRouterDom.createBrowserRouter)([
     {
         path: '/',
-        Component: App_1.default,
+        Component: _App.default,
         children: [
-            { index: true, element: <DashboardPage_1.default /> },
-            { path: 'workspace', element: <ProjectWorkspacePage_1.default /> },
-            { path: 'tasks', element: <TaskPlannerPage_1.default /> },
-            { path: 'agents', element: <AgentMonitorPage_1.default /> },
-            { path: 'timeline', element: <ExecutionTimelinePage_1.default /> },
-            { path: 'approvals', element: <ApprovalCenterPage_1.default /> },
-            { path: 'memory', element: <MemoryRAGPage_1.default /> },
-            { path: 'debugging', element: <DebuggingCenterPage_1.default /> },
-            { path: 'settings', element: <SettingsPage_1.default /> },
+            { index: true, element: <_DashboardPage.default /> },
+            { path: 'workspace', element: <_ProjectWorkspacePage.default /> },
+            { path: 'tasks', element: <_TaskPlannerPage.default /> },
+            { path: 'agents', element: <_AgentMonitorPage.default /> },
+            { path: 'timeline', element: <_ExecutionTimelinePage.default /> },
+            { path: 'approvals', element: <_ApprovalCenterPage.default /> },
+            { path: 'memory', element: <_MemoryRAGPage.default /> },
+            { path: 'debugging', element: <_DebuggingCenterPage.default /> },
+            { path: 'settings', element: <_SettingsPage.default /> },
         ],
     },
 ]);
-exports.default = exports.router;
